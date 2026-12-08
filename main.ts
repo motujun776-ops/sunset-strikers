@@ -38,6 +38,106 @@ const caps: DossierCaps = {
   game_max_bytes: 50331648,
   game_path_max_bytes: 1000,
 };
+
+// ---- Sunset Strikers: this entry's own metadata and pre-build checks ----
+//
+// The kit's main.ts hands in whatever sits in game/ and screenshots/ without
+// knowing which game it is. This block is Sunset Strikers' own: it names the
+// game, records how it plays, checks the four screenshots are present and
+// inside the size cap before the dossier build runs, and writes the metadata
+// out beside dossier.json so a reader of /output learns the game at a glance.
+
+const GAME_META = {
+  title: 'Sunset Strikers',
+  bounty: 'best-soccer-game-20261207-1600',
+  genre: '5-a-side arcade soccer',
+  tagline: 'Two minutes under the floodlights at sunset: outscore the Azure Waves before the clock runs out.',
+  teams: { home: 'Sunset Strikers (orange)', away: 'Azure Waves (blue)' },
+  matchLengthSeconds: 120,
+  controls: {
+    move: 'WASD / arrow keys (control auto-switches to the teammate nearest the ball)',
+    shoot: 'SPACE (aims with your movement)',
+    sprint: 'SHIFT',
+    clickToMove: 'Click the pitch to run the controlled player there',
+    pause: 'P / Esc',
+    restart: 'R',
+    mute: 'M',
+  },
+  screenshots: [
+    { file: '1-start.jpg', caption: 'Title screen and kick-off' },
+    { file: '2-play.jpg', caption: 'Open play under the floodlights' },
+    { file: '3-goal.jpg', caption: 'Goal celebration with confetti' },
+    { file: '4-end.jpg', caption: 'Full-time result and rematch' },
+  ],
+} as const;
+
+type ShotCheck = { name: string; bytes: number; mediaType: 'image/png' | 'image/jpeg' };
+
+/** PNG and JPEG magic bytes, read from a file's first 8 bytes. */
+function shotMediaType(head: Buffer): ShotCheck['mediaType'] | null {
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (head.equals(png)) return 'image/png';
+  if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) return 'image/jpeg';
+  return null;
+}
+
+/**
+ * Check the screenshots this entry hands in, before the dossier build runs:
+ * the folder must exist, it must hold exactly the shots GAME_META lists, each
+ * one a PNG or JPEG and no bigger than the cap the dossier would enforce.
+ * Returns one entry per shot, in name order. Throws a plain Error naming
+ * every problem found, so a local run fails fast with something actionable
+ * instead of letting buildDossier stop at its first refusal.
+ */
+function validateScreenshots(dir: string, caps: DossierCaps): ShotCheck[] {
+  const shotsDir = join(dir, 'screenshots');
+  const problems: string[] = [];
+  if (!existsSync(shotsDir)) throw new Error('screenshots/: folder is missing — the entry hands in 4 renders of the game');
+  const expected = GAME_META.screenshots.map((s) => s.file);
+  const maxBytes = caps.screenshots?.max_bytes ?? DOSSIER_MAX_BYTES;
+  const checked: ShotCheck[] = [];
+  for (const name of expected) {
+    const path = join(shotsDir, name);
+    if (!existsSync(path)) { problems.push(`screenshots/${name} is missing`); continue; }
+    const bytes = lstatSync(path).size;
+    if (bytes > maxBytes) problems.push(`screenshots/${name} is ${bytes.toLocaleString('en-US')} bytes, over the ${maxBytes.toLocaleString('en-US')} byte cap`);
+    const head = Buffer.alloc(8);
+    const fd = openSync(path, 'r');
+    try { readSync(fd, head, 0, 8, 0); } finally { closeSync(fd); }
+    const mediaType = shotMediaType(head);
+    if (mediaType === null) problems.push(`screenshots/${name} is neither a PNG nor a JPEG`);
+    else checked.push({ name, bytes, mediaType });
+  }
+  // Anything extra in the folder would also ride into the dossier; say so.
+  for (const entry of readdirSync(shotsDir, { withFileTypes: true })) {
+    if (entry.isFile() && !entry.name.startsWith('.') && !expected.includes(entry.name)) {
+      problems.push(`screenshots/${entry.name} is not one of the 4 listed shots — remove it or add it to GAME_META.screenshots`);
+    }
+  }
+  if (problems.length > 0) throw new Error(`screenshots/ failed validation (${problems.length} problem${problems.length === 1 ? '' : 's'}):\n${problems.map((p) => `  ${p}`).join('\n')}`);
+  return checked;
+}
+
+/**
+ * Write the game's metadata beside dossier.json: title, how it plays, and
+ * the validated screenshot list with sizes, so the handed-in output describes
+ * the game instead of only carrying its files.
+ */
+function writeGameMeta(outDir: string, shots: ShotCheck[]): void {
+  const meta = {
+    ...GAME_META,
+    screenshots: GAME_META.screenshots.map((shot) => {
+      const found = shots.find((s) => s.name === shot.file)!;
+      return { ...shot, bytes: found.bytes, media_type: found.mediaType };
+    }),
+  };
+  writeFileSync(join(outDir, 'game-meta.json'), `${JSON.stringify(meta, null, 2)}\n`);
+}
+
+// Run the screenshot checks before the dossier build, so a bad shot fails
+// here with a clear message instead of mid-build.
+const shots = validateScreenshots(here, caps);
+
 try {
   writeFileSync(
     join(out, 'dossier.json'),
@@ -49,6 +149,13 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, 'game', caps, err));
   process.exitCode = 1;
+}
+
+// The dossier is written: add this game's metadata beside it and say what went in.
+if (process.exitCode !== 1) {
+  writeGameMeta(out, shots);
+  const totalShotBytes = shots.reduce((sum, s) => sum + s.bytes, 0);
+  console.log(`${GAME_META.title}: dossier.json written, ${shots.length} screenshots (${totalShotBytes.toLocaleString('en-US')} bytes) + game-meta.json in ${out}`);
 }
 
 // ---- dossier refusals: this block is the same in every make.fun game and app kit's main.ts ----
